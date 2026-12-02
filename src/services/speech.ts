@@ -53,11 +53,12 @@ interface ActiveTtsJob {
   failureReason?: SpeechFallbackReason;
   retryAfterSeconds?: number;
   fallbackReason?: string;
+  serverAlreadyFailedOver?: boolean;
   listeners: Set<() => void>;
 }
 
 const TTS_SAMPLE_RATE = 24000;
-const FIRST_CHUNK_TIMEOUT_MS = 20000;
+const FIRST_CHUNK_TIMEOUT_MS = 16000;
 const MAX_CLIENT_CACHE_ITEMS = 60;
 const PREFERRED_LOCAL_VOICE_KEY = 'jurismentor_preferred_local_voice_v1';
 const IDB_NAME = 'jurismentor_tts_audio_db';
@@ -674,6 +675,7 @@ export class ProfessorAudioService {
         job.failureReason = json.reason || 'unavailable';
         job.retryAfterSeconds = json.retryAfterSeconds;
         job.fallbackReason = json.message || 'Fallback solicitado';
+        job.serverAlreadyFailedOver = true;
         throw new Error(job.fallbackReason);
       }
 
@@ -739,6 +741,7 @@ export class ProfessorAudioService {
             job.failureReason = event.reason || 'unavailable';
             job.retryAfterSeconds = event.retryAfterSeconds;
             job.fallbackReason = event.message || event.error || 'Fallback local solicitado';
+            job.serverAlreadyFailedOver = true;
             throw new Error(job.fallbackReason);
           } else if (event.type === 'done') {
             job.completed = true;
@@ -880,11 +883,18 @@ export class ProfessorAudioService {
     sessionId: number,
     reason: SpeechFallbackReason = 'unavailable',
     message?: string,
-    retryAfterSeconds?: number
+    retryAfterSeconds?: number,
+    skipUnary = false
   ): Promise<void> {
     if (sessionId !== this.playbackSessionId) return;
 
-    if (reason === 'quota' || reason === 'auth' || reason === 'missing_key' || reason === 'timeout') {
+    if (
+      skipUnary ||
+      reason === 'quota' ||
+      reason === 'auth' ||
+      reason === 'missing_key' ||
+      reason === 'timeout'
+    ) {
       this.isLoadingNeural = false;
       this.applyServerFailureState(reason, message, retryAfterSeconds);
       this.playWithLocalSpeech(formatted, reason, message);
@@ -1141,7 +1151,8 @@ export class ProfessorAudioService {
             sessionId,
             job.failureReason || 'unavailable',
             job.fallbackReason,
-            job.retryAfterSeconds
+            job.retryAfterSeconds,
+            Boolean(job.serverAlreadyFailedOver)
           );
         }
         return;
@@ -1157,7 +1168,8 @@ export class ProfessorAudioService {
           sessionId,
           job.failureReason || 'unavailable',
           job.fallbackReason,
-          job.retryAfterSeconds
+          job.retryAfterSeconds,
+          Boolean(job.serverAlreadyFailedOver)
         );
       }
     };

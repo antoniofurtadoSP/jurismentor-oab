@@ -330,6 +330,7 @@ function getConfiguredTtsEngines(): TtsEngineConfig[] {
     pushUniqueGeminiKey(extra);
   }
 
+  // Primeiro todos os motores de baixa latência (flash-lite-tts) em todas as chaves
   geminiKeys.forEach((key, idx) => {
     const client = getGeminiClientForKey(key, idx === 0);
     const keySuffix = idx === 0 ? '' : ` (Chave ${idx + 1})`;
@@ -344,6 +345,14 @@ function getConfiguredTtsEngines(): TtsEngineConfig[] {
       model: 'gemini-3.8-flash-lite-tts',
       client,
     });
+  });
+
+  // Backup secundário Gemini (flash-tts) somente se flash-lite-tts esgotar em todas as chaves
+  geminiKeys.forEach((key, idx) => {
+    const client = getGeminiClientForKey(key, idx === 0);
+    const keySuffix = idx === 0 ? '' : ` (Chave ${idx + 1})`;
+    const keyGroup = `gemini-key-${idx}`;
+
     engines.push({
       id: `gemini:${idx}:gemini-3.8-flash-tts`,
       keyGroup,
@@ -473,6 +482,21 @@ function classifyTtsError(err: any, providerLabel = 'Motor de Voz IA'): TtsFailu
     };
   }
 
+  if (
+    err?.name === 'AbortError' ||
+    err?.name === 'TimeoutError' ||
+    combined.includes('abort') ||
+    combined.includes('timed out') ||
+    combined.includes('timeout')
+  ) {
+    return {
+      reason: 'unavailable',
+      retryAfterSeconds: 45,
+      message: `${providerLabel} demorou para responder.`,
+      rawError: msg || serialized,
+    };
+  }
+
   return {
     reason: 'unavailable',
     message: `${providerLabel} temporariamente indisponível.`,
@@ -563,49 +587,153 @@ function splitTextForTts(text: string, firstSegmentMax = 180, nextSegmentMax = 5
 async function synthesizeWithGeminiEngine(
   engine: TtsEngineConfig,
   cleanText: string,
-  selectedVoice: string
+  selectedVoice: string,
+  timeoutMs = 10000
 ): Promise<TtsSynthesisSuccess> {
   if (!engine.client || !engine.model) {
     throw Object.assign(new Error('Cliente Gemini TTS não inicializado.'), { status: 500 });
   }
 
-  const ttsResponse = await engine.client.models.generateContent({
-    model: engine.model,
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          {
-            text: cleanText,
-            speechMetadata: {
-              style: 'Professor de Direito brasileiro, tom humano natural, acolhedor, amigável e pausado',
-            },
-          } as any,
-        ],
-      },
-    ],
-    config: {
-      responseModalities: ['AUDIO'],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: { voiceName: selectedVoice },
-        },
-      },
-    },
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  const base64Audio = ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-  if (!base64Audio) {
-    throw new Error('Modelo Gemini não retornou dados de áudio.');
+  try {
+    const ttsResponse = await engine.client.models.generateContent({
+      model: engine.model,
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: cleanText,
+              speechMetadata: {
+                style: 'Professor de Direito brasileiro, tom humano natural, acolhedor, amigável e pausado',
+              },
+            } as any,
+          ],
+        },
+      ],
+      config: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: selectedVoice },
+          },
+        },
+        abortSignal: controller.signal,
+      },
+    });
+
+    const base64Audio = ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (!base64Audio) {
+      throw new Error('Modelo Gemini não retornou dados de áudio.');
+    }
+
+    return {
+      buffer: Buffer.from(base64Audio, 'base64'),
+      mimeType: 'audio/wav',
+      isPcmWav: true,
+      providerLabel: engine.label,
+      engineId: engine.id,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function streamGeminiEngineSegment(
+  engine: TtsEngineConfig,
+  cleanText: string,
+  selectedVoice: string,
+  onPcmChunk: (pcmChunk: Buffer) => void,
+  shouldStop: () => boolean,
+  firstChunkTimeoutMs = 8500
+): Promise<{ providerLabel: string; engineId: string; chunkCount: number }> {
+  if (!engine.client || !engine.model) {
+    throw Object.assign(new Error('Cliente Gemini TTS não inicializado.'), { status: 500 });
   }
 
-  return {
-    buffer: Buffer.from(base64Audio, 'base64'),
-    mimeType: 'audio/wav',
-    isPcmWav: true,
-    providerLabel: engine.label,
-    engineId: engine.id,
-  };
+  const controller = new AbortController();
+  let gotFirstChunk = false;
+  let leftoverByte: number | null = null;
+  let chunkCount = 0;
+
+  const firstChunkTimer = setTimeout(() => {
+    if (!gotFirstChunk) {
+      controller.abort();
+    }
+  }, firstChunkTimeoutMs);
+
+  try {
+    const stream = await engine.client.models.generateContentStream({
+      model: engine.model,
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: cleanText,
+              speechMetadata: {
+                style: 'Professor de Direito brasileiro, tom humano natural, acolhedor, amigável e pausado',
+              },
+            } as any,
+          ],
+        },
+      ],
+      config: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: selectedVoice },
+          },
+        },
+        abortSignal: controller.signal,
+      },
+    });
+
+    for await (const chunk of stream) {
+      if (shouldStop()) {
+        controller.abort();
+        break;
+      }
+
+      const base64Data = chunk.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (!base64Data) continue;
+
+      let rawBuf: Buffer = Buffer.from(base64Data, 'base64');
+      if (!gotFirstChunk) {
+        gotFirstChunk = true;
+        clearTimeout(firstChunkTimer);
+        rawBuf = extractPcmFromWav(rawBuf);
+      }
+
+      if (leftoverByte !== null) {
+        rawBuf = Buffer.concat([Buffer.from([leftoverByte]), rawBuf]);
+        leftoverByte = null;
+      }
+      if (rawBuf.length % 2 !== 0) {
+        leftoverByte = rawBuf[rawBuf.length - 1];
+        rawBuf = rawBuf.subarray(0, rawBuf.length - 1);
+      }
+
+      if (rawBuf.length >= 2) {
+        chunkCount += 1;
+        onPcmChunk(rawBuf);
+      }
+    }
+
+    if (chunkCount === 0 && !shouldStop()) {
+      throw new Error('Stream Gemini encerrado sem chunks de áudio.');
+    }
+
+    return {
+      providerLabel: engine.label,
+      engineId: engine.id,
+      chunkCount,
+    };
+  } finally {
+    clearTimeout(firstChunkTimer);
+  }
 }
 
 async function synthesizeWithGoogleCloudEngine(
@@ -727,26 +855,32 @@ async function synthesizeWithElevenLabsEngine(
     ? process.env.ELEVENLABS_VOICE_ID_MALE?.trim() || 'pNInz6obpgDQGcFmaJgB'
     : process.env.ELEVENLABS_VOICE_ID_FEMALE?.trim() || 'EXAVITQu4vr4xnSDxMaL';
 
-  const response = await fetch(
-    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
-    {
-      method: 'POST',
-      headers: {
-        'xi-api-key': engine.apiKey,
-        'Content-Type': 'application/json',
-        Accept: 'audio/mpeg',
-      },
-      body: JSON.stringify({
-        text: cleanText,
-        model_id: 'eleven_multilingual_v2',
-        voice_settings: {
-          stability: 0.55,
-          similarity_boost: 0.78,
+  const requestElevenLabsModel = (modelId: 'eleven_flash_v2_5' | 'eleven_multilingual_v2') =>
+    fetch(
+      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_64`,
+      {
+        method: 'POST',
+        headers: {
+          'xi-api-key': engine.apiKey,
+          'Content-Type': 'application/json',
+          Accept: 'audio/mpeg',
         },
-      }),
-      signal: AbortSignal.timeout(15000),
-    }
-  );
+        body: JSON.stringify({
+          text: cleanText,
+          model_id: modelId,
+          voice_settings: {
+            stability: 0.55,
+            similarity_boost: 0.78,
+          },
+        }),
+        signal: AbortSignal.timeout(12000),
+      }
+    );
+
+  let response = await requestElevenLabsModel('eleven_flash_v2_5');
+  if (!response.ok && (response.status === 400 || response.status === 404 || response.status === 422)) {
+    response = await requestElevenLabsModel('eleven_multilingual_v2');
+  }
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
@@ -831,6 +965,8 @@ async function synthesizeWithEngineFailover(
 
       if (classified.reason === 'quota') {
         setEngineCooldown(engine.id, classified.retryAfterSeconds ?? 60);
+      } else if (classified.retryAfterSeconds) {
+        setEngineCooldown(engine.id, classified.retryAfterSeconds, 90);
       } else if (classified.reason === 'auth') {
         for (const sibling of engines) {
           if (sibling.keyGroup === engine.keyGroup) {
@@ -932,30 +1068,8 @@ app.post('/api/tts/stream', ttsLimiter, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Accel-Buffering', 'no');
 
-    const segments = splitTextForTts(cleanText, 780, 960);
+    const segments = splitTextForTts(cleanText, 360, 560);
 
-    // Texto curto (1 segmento): percorre toda a cadeia multi-IA (Gemini models -> backup keys -> Google Cloud / OpenAI / ElevenLabs)
-    if (segments.length === 1) {
-      const outcome = await synthesizeWithEngineFailover(segments[0], selectedVoice, allEngines);
-      if (outcome.success) {
-        const audioUrl = `data:${outcome.success.mimeType};base64,${outcome.success.buffer.toString('base64')}`;
-        setTtsCacheEntry(cacheKey, audioUrl);
-        sendLine({ type: 'wav', audioUrl, provider: outcome.success.providerLabel });
-        sendLine({ type: 'done' });
-        return res.end();
-      }
-      sendLine({
-        type: 'fallback',
-        reason: outcome.failure?.reason || 'unavailable',
-        retryAfterSeconds: outcome.failure?.retryAfterSeconds,
-        message: outcome.failure?.message || 'Nenhum áudio retornado pelos motores de IA.',
-      });
-      return res.end();
-    }
-
-    // Texto longo (múltiplos segmentos):
-    // 1) Tenta streaming PCM pelos motores Gemini disponíveis (com failover entre modelos e chaves backup)
-    // 2) Se nenhum motor Gemini conseguir iniciar (cota/indisponível), alterna imediatamente para IAs externas (MP3 completo em 1 chamada)
     let clientClosed = false;
     res.on('close', () => {
       clientClosed = true;
@@ -968,32 +1082,77 @@ app.post('/api/tts/stream', ttsLimiter, async (req, res) => {
     const pcmParts: Buffer[] = [];
     let geminiLastFailure: TtsFailureInfo | undefined;
     let activeStreamProvider: string | undefined;
+    let completedSegmentsCount = 0;
 
     if (availableGemini.length > 0) {
       sendLine({ type: 'meta', totalSegments: segments.length });
 
       for (let i = 0; i < segments.length; i++) {
         if (clientClosed || res.writableEnded) break;
-        const outcome = await synthesizeWithEngineFailover(segments[i], selectedVoice, geminiEngines);
-        if (clientClosed || res.writableEnded) break;
 
-        if (!outcome.success) {
-          geminiLastFailure = outcome.failure;
-          break;
+        let segmentSucceeded = false;
+        const candidates = getAvailableAndMinCooldown(geminiEngines).available;
+
+        for (const engine of candidates) {
+          if (clientClosed || res.writableEnded) break;
+          if (getEngineCooldownRemaining(engine.id) > 0) continue;
+
+          let emittedForEngine = false;
+          try {
+            const streamOutcome = await streamGeminiEngineSegment(
+              engine,
+              segments[i],
+              selectedVoice,
+              (pcmChunk) => {
+                emittedForEngine = true;
+                activeStreamProvider = engine.label;
+                pcmParts.push(pcmChunk);
+                sendLine({
+                  type: 'pcm',
+                  index: i,
+                  total: segments.length,
+                  data: pcmChunk.toString('base64'),
+                  provider: activeStreamProvider,
+                });
+              },
+              () => clientClosed || res.writableEnded,
+              5500
+            );
+            activeStreamProvider = streamOutcome.providerLabel;
+            geminiLastFailure = undefined;
+            segmentSucceeded = true;
+            completedSegmentsCount += 1;
+            break;
+          } catch (err: any) {
+            const classified = classifyTtsError(err, engine.label);
+            geminiLastFailure = classified;
+            console.warn(
+              `[TTS Stream Failover] Motor ${engine.id} falhou (${classified.reason}):`,
+              err?.message || err
+            );
+
+            if (classified.reason === 'quota') {
+              setEngineCooldown(engine.id, classified.retryAfterSeconds ?? 60);
+            } else if (classified.retryAfterSeconds) {
+              setEngineCooldown(engine.id, classified.retryAfterSeconds, 90);
+            } else if (classified.reason === 'auth') {
+              for (const sibling of geminiEngines) {
+                if (sibling.keyGroup === engine.keyGroup) {
+                  setEngineCooldown(sibling.id, 600, 600);
+                }
+              }
+            }
+
+            // Se já enviou chunks parciais deste segmento, não duplica o mesmo segmento em outro motor
+            if (emittedForEngine) {
+              segmentSucceeded = true;
+              break;
+            }
+          }
         }
 
-        activeStreamProvider = outcome.success.providerLabel;
-        const pcm = extractPcmFromWav(outcome.success.buffer);
-        if (pcm.length >= 2) {
-          const alignedPcm = pcm.length % 2 === 0 ? pcm : pcm.subarray(0, pcm.length - 1);
-          pcmParts.push(alignedPcm);
-          sendLine({
-            type: 'pcm',
-            index: i,
-            total: segments.length,
-            data: alignedPcm.toString('base64'),
-            provider: activeStreamProvider,
-          });
+        if (!segmentSucceeded) {
+          break;
         }
       }
     }
@@ -1032,7 +1191,7 @@ app.post('/api/tts/stream', ttsLimiter, async (req, res) => {
       return res.end();
     }
 
-    if (!geminiLastFailure && pcmParts.length === segments.length) {
+    if (completedSegmentsCount === segments.length && pcmParts.length > 0) {
       const fullWav = createWavFromPcm(Buffer.concat(pcmParts), 24000, 1, 16);
       setTtsCacheEntry(cacheKey, `data:audio/wav;base64,${fullWav.toString('base64')}`);
     }
